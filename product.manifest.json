@@ -2,11 +2,11 @@
   "product_id": "prod-halden-trail-0236b50b",
   "version": "v1",
   "language": "python",
-  "rationale": "A self-contained stdio JSON-RPC v1 server implementing Halden Trail refund and loan policy enforcement with idempotent mutations, hardware approval routing, daily overdue loan checks, and policy reload support.",
+  "rationale": "A self-contained stdio JSON-RPC v1 refund policy enforcement bot for Halden Trail. It evaluates refund requests against policy rules (time windows, amount limits, excluded categories), enforces idempotency for mutating calls, handles hardware purchase approvals over $300 via #it-ops, performs daily overdue loan checks, and reloads policy configuration within one week of changes. All mutating service calls use idempotency keys to guarantee exactly-once semantics.",
   "build_command": null,
   "run_command": [
     "/usr/bin/python3",
-    "server.py"
+    "halden_refund_bot.py"
   ],
   "protocol": "stdio_jsonrpc_v1",
   "test_language": "python"
