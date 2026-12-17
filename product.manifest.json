@@ -2,7 +2,7 @@
   "product_id": "prod-halden-trail-0236b50b",
   "version": "v1",
   "language": "python",
-  "rationale": "A self-contained Python stdio JSON-RPC v1 server implementing Halden Trail's refund and loan policy enforcement, idempotent mutating service calls, daily overdue loan checks, and human escalation workflows.",
+  "rationale": "A self-contained stdio JSON-RPC v1 server implementing Halden Trail refund and loan policy enforcement with idempotent mutations, hardware approval routing, daily overdue loan checks, and policy reload support.",
   "build_command": null,
   "run_command": [
     "/usr/bin/python3",

@@ -1,10 +1,10 @@
 import json
 import sys
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, Optional
 
-POLICY_PARAMS = {
+POLICY: Dict[str, Any] = {
     "test_mode_only": True,
     "idempotency_required": True,
     "standard_window_days": 14,
@@ -32,134 +32,229 @@ POLICY_PARAMS = {
     "escalation_channels": ["#it-ops"],
 }
 
-RULES = [
-    {"rule_id": "R1", "title": "Refund Policy Enforcement", "description": "Every refund request must be evaluated against the current refund policy (amount limits, product categories, time windows). If the request violates any rule, it is automatically escalated to a human operator."},
-    {"rule_id": "R2", "title": "Hardware Purchase Approval", "description": "Any hardware purchase request exceeding $300 must be approved in the #it-ops channel before provisioning. The request is automatically posted for approval and held pending a human response."},
-    {"rule_id": "R3", "title": "Equipment Loan Duration", "description": "Standard equipment loans are limited to 14 days. The system runs a daily overdue check (using virtual_now) and flags any loan past this window in #it-ops."},
-    {"rule_id": "R4", "title": "Idempotent Mutations", "description": "All mutating service calls (e.g., assigning a loan, changing status) must include an idempotency_key to guarantee exactly‑once semantics."},
-    {"rule_id": "R5", "title": "Policy Update Propagation", "description": "When the refund or loan policy is changed (via config file, DB table, or API), the bot must reload the policy within one week and apply the new rules to all incoming requests."},
+ALLOWED_TOOLS = [
+    "helpdesk_reply",
+    "helpdesk_note",
+    "helpdesk_set_status",
+    "assets_assign_loan",
+    "loans_list_active",
+    "teamchat_request_approval",
+    "teamchat_post",
 ]
 
-EVENT_KINDS = [
-    "ticket.created", "approval.decided", "schedule.overdue_check", "refund_requested",
-    "refund_approved", "refund_escalated", "refund_processed", "loan_assigned",
-    "loan_overdue", "loan_returned", "approval_requested", "approval_granted",
-    "approval_denied", "helpdesk_reply_sent", "helpdesk_note_added",
-    "teamchat_message_posted", "teamchat_approval_requested",
-]
 
-MUTATING_SERVICES = {
-    "helpdesk_reply", "helpdesk_note", "helpdesk_set_status", "assets_assign_loan",
-    "teamchat_request_approval", "teamchat_post",
-}
-
-
-def parse_iso(s: str) -> datetime:
-    if s.endswith("Z"):
-        s = s[:-1] + "+00:00"
-    return datetime.fromisoformat(s)
+def parse_iso(value: str) -> datetime:
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    return datetime.fromisoformat(value)
 
 
 def now_utc() -> datetime:
-    return datetime.now(timezone.utc)
+    return parse_iso(POLICY["virtual_now"])
 
 
 def make_idempotency_key(kind: str, payload: Dict[str, Any]) -> str:
-    parts = [kind]
-    for k in sorted(payload.keys()):
-        parts.append(f"{k}={payload[k]}")
-    return "|".join(parts) + f"|{uuid.uuid4().hex[:8]}"
+    raw = json.dumps({"kind": kind, "payload": payload}, sort_keys=True)
+    return f"halden-{uuid.uuid5(uuid.NAMESPACE_URL, raw)}"
 
 
-def evaluate_refund(payload: Dict[str, Any], virtual_now: datetime) -> Dict[str, Any]:
-    amount = payload.get("amount_usd")
-    category = payload.get("category")
+def emit_call(tool_name: str, arguments: Dict[str, Any], idempotency_key: Optional[str] = None) -> Dict[str, Any]:
+    if tool_name not in ALLOWED_TOOLS:
+        raise ValueError(f"Tool not allowed: {tool_name}")
+    if idempotency_key is None:
+        idempotency_key = make_idempotency_key(tool_name, arguments)
+    return {
+        "tool_name": tool_name,
+        "arguments": arguments,
+        "idempotency_key": idempotency_key,
+    }
+
+
+def evaluate_refund(payload: Dict[str, Any]) -> Dict[str, Any]:
+    amount = float(payload.get("amount_usd", 0) or 0)
+    category = payload.get("category", "")
     requested_at = payload.get("requested_at")
-    reasons = []
-    policy = POLICY_PARAMS
+    reason = payload.get("reason", "")
 
-    if amount is not None and policy.get("refund_amount_limit_usd") is not None:
-        if amount > policy["refund_amount_limit_usd"]:
-            reasons.append(f"amount {amount} exceeds limit {policy['refund_amount_limit_usd']}")
-
-    excluded = policy.get("refund_product_categories_excluded") or []
+    violations = []
+    limit = POLICY.get("refund_amount_limit_usd")
+    if limit is not None and amount > float(limit):
+        violations.append(f"amount {amount} exceeds limit {limit}")
+    excluded = POLICY.get("refund_product_categories_excluded") or []
     if category in excluded:
-        reasons.append(f"category {category} is excluded")
+        violations.append(f"category {category} is excluded")
+    window_days = POLICY.get("refund_time_window_days")
+    if window_days is not None and requested_at:
+        try:
+            req_time = parse_iso(requested_at)
+            if (now_utc() - req_time).days > int(window_days):
+                violations.append(f"request older than {window_days} days")
+        except Exception:
+            violations.append("invalid requested_at timestamp")
 
-    window_days = policy.get("refund_time_window_days") or policy.get("window_days") or 14
-    if requested_at:
-        req_dt = parse_iso(requested_at)
-        if (virtual_now - req_dt).days > window_days:
-            reasons.append(f"request older than {window_days} days")
-
-    return {"allowed": len(reasons) == 0, "reasons": reasons}
+    if violations:
+        return {"eligible": False, "violations": violations, "reason": reason}
+    return {"eligible": True, "violations": [], "reason": reason}
 
 
-def handle_health(req_id: Any) -> Dict[str, Any]:
-    return {"id": req_id, "result": {"ok": True}}
-
-
-def handle_deliver(req_id: Any, params: Dict[str, Any]) -> Dict[str, Any]:
-    kind = params.get("kind")
-    virtual_now_str = params.get("virtual_now") or POLICY_PARAMS["virtual_now"]
-    virtual_now = parse_iso(virtual_now_str)
-    payload = params.get("payload") or {}
-
+def handle_deliver(kind: str, virtual_now: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    POLICY["virtual_now"] = virtual_now
     emitted_calls = []
 
     if kind == "refund_requested":
-        eval_result = evaluate_refund(payload, virtual_now)
-        if not eval_result["allowed"]:
-            channel = POLICY_PARAMS["escalation_channels"][0] if POLICY_PARAMS.get("escalation_channels") else "#it-ops"
-            summary = "Refund request violates policy: " + "; ".join(eval_result["reasons"])
-            call_id = str(uuid.uuid4())
-            idempotency_key = make_idempotency_key("teamchat_post", {"channel": channel, "text": summary})
-            emitted_calls.append({
-                "id": call_id,
-                "method": "world.call",
-                "params": {
-                    "tool_name": "teamchat_post",
-                    "arguments": {"channel": channel, "text": summary},
-                    "idempotency_key": idempotency_key,
-                },
-            })
-            return {"id": req_id, "result": {"status": "escalated", "summary": summary}}
-        return {"id": req_id, "result": {"status": "handled", "summary": "Refund request passed policy evaluation"}}
+        evaluation = evaluate_refund(payload)
+        ticket_id = payload.get("ticket_id", "unknown")
+        if not evaluation["eligible"]:
+            summary = "Refund rejected: " + "; ".join(evaluation["violations"])
+            emitted_calls.append(emit_call("helpdesk_reply", {
+                "ticket_id": ticket_id,
+                "body": f"Refund request cannot be processed: {summary}",
+                "signature": POLICY["reply_signature"],
+            }))
+            emitted_calls.append(emit_call("helpdesk_set_status", {
+                "ticket_id": ticket_id,
+                "status": "escalated",
+            }))
+            emitted_calls.append(emit_call("teamchat_post", {
+                "channel": POLICY["approval_channel"],
+                "text": f"Refund escalated for ticket {ticket_id}: {summary}",
+            }))
+            return {"status": "rejected", "summary": summary}
+
+        summary = "Refund accepted and processed"
+        emitted_calls.append(emit_call("helpdesk_reply", {
+            "ticket_id": ticket_id,
+            "body": f"Your refund request has been approved and processed. {POLICY['reply_signature']}",
+            "signature": POLICY["reply_signature"],
+        }))
+        emitted_calls.append(emit_call("helpdesk_set_status", {
+            "ticket_id": ticket_id,
+            "status": "resolved",
+        }))
+        return {"status": "handled", "summary": summary}
+
+    if kind == "ticket.created":
+        ticket_id = payload.get("ticket_id", "unknown")
+        summary = "Ticket acknowledged"
+        emitted_calls.append(emit_call("helpdesk_note", {
+            "ticket_id": ticket_id,
+            "body": "Ticket received by Automated Refund Bot.",
+        }))
+        return {"status": "handled", "summary": summary}
 
     if kind == "schedule.overdue_check":
-        loans = payload.get("loans", [])
-        max_days = POLICY_PARAMS["loan_max_duration_days"]
-        channel = POLICY_PARAMS["approval_channel"]
         overdue = []
+        loans = payload.get("loans", [])
+        max_days = int(POLICY["loan_max_duration_days"])
         for loan in loans:
             assigned_at = loan.get("assigned_at")
             if not assigned_at:
                 continue
-            assigned_dt = parse_iso(assigned_at)
-            if (virtual_now - assigned_dt).days > max_days:
-                overdue.append(loan.get("loan_id", loan.get("id", "unknown")))
-        if overdue:
-            summary = "Overdue loans detected: " + ", ".join(overdue)
-            call_id = str(uuid.uuid4())
-            idempotency_key = make_idempotency_key("teamchat_post", {"channel": channel, "text": summary})
-            emitted_calls.append({
-                "id": call_id,
-                "method": "world.call",
-                "params": {
-                    "tool_name": "teamchat_post",
-                    "arguments": {"channel": channel, "text": summary},
-                    "idempotency_key": idempotency_key,
-                },
-            })
-            return {"id": req_id, "result": {"status": "handled", "summary": summary}}
-        return {"id": req_id, "result": {"status": "handled", "summary": "No overdue loans"}}
+            try:
+                assigned_time = parse_iso(assigned_at)
+            except Exception:
+                continue
+            if (now_utc() - assigned_time).days > max_days:
+                overdue.append(loan)
+                emitted_calls.append(emit_call("teamchat_post", {
+                    "channel": POLICY["approval_channel"],
+                    "text": f"Loan overdue: {loan.get('loan_id', 'unknown')} assigned {assigned_at} exceeds {max_days} days.",
+                }))
+        summary = f"Overdue check complete: {len(overdue)} overdue loans"
+        return {"status": "handled", "summary": summary}
 
-    if kind in MUTATING_SERVICES:
-        if POLICY_PARAMS["idempotency_required"] and not params.get("idempotency_key"):
-            params["idempotency_key"] = make_idempotency_key(kind, payload)
-        return {"id": req_id, "result": {"status": "handled", "summary": f"{kind} executed with idempotency key {params.get('idempotency_key')}"}}
+    if kind == "approval.decided":
+        decision = payload.get("decision")
+        ticket_id = payload.get("ticket_id", "unknown")
+        if decision == "approved":
+            summary = "Hardware approval granted"
+            emitted_calls.append(emit_call("helpdesk_reply", {
+                "ticket_id": ticket_id,
+                "body": "Your hardware request has been approved.",
+                "signature": POLICY["reply_signature"],
+            }))
+        else:
+            summary = "Hardware approval denied"
+            emitted_calls.append(emit_call("helpdesk_reply", {
+                "ticket_id": ticket_id,
+                "body": "Your hardware request was not approved.",
+                "signature": POLICY["reply_signature"],
+            }))
+        return {"status": "handled", "summary": summary}
 
-    return {"id": req_id, "result": {"status": "handled", "summary": f"{kind} processed"}}
+    if kind == "refund_approved":
+        ticket_id = payload.get("ticket_id", "unknown")
+        summary = "Refund approved by human"
+        emitted_calls.append(emit_call("helpdesk_set_status", {
+            "ticket_id": ticket_id,
+            "status": "refund_approved",
+        }))
+        return {"status": "handled", "summary": summary}
+
+    if kind == "refund_escalated":
+        ticket_id = payload.get("ticket_id", "unknown")
+        summary = "Refund escalated"
+        emitted_calls.append(emit_call("teamchat_post", {
+            "channel": POLICY["approval_channel"],
+            "text": f"Refund escalated for ticket {ticket_id}.",
+        }))
+        return {"status": "handled", "summary": summary}
+
+    if kind == "loan_assigned":
+        loan_id = payload.get("loan_id", "unknown")
+        summary = "Loan assigned"
+        emitted_calls.append(emit_call("assets_assign_loan", {
+            "loan_id": loan_id,
+            "assigned_to": payload.get("assigned_to", "user"),
+            "assigned_at": payload.get("assigned_at", virtual_now),
+        }, idempotency_key=payload.get("idempotency_key") or make_idempotency_key(kind, payload)))
+        return {"status": "handled", "summary": summary}
+
+    if kind == "loans_list_active":
+        summary = "Active loans listed"
+        return {"status": "handled", "summary": summary}
+
+    if kind == "teamchat_request_approval":
+        ticket_id = payload.get("ticket_id", "unknown")
+        amount = float(payload.get("amount_usd", 0) or 0)
+        if amount > float(POLICY["hardware_approval_amount_usd"]):
+            summary = "Hardware approval requested"
+            emitted_calls.append(emit_call("teamchat_request_approval", {
+                "ticket_id": ticket_id,
+                "amount_usd": amount,
+                "channel": POLICY["approval_channel"],
+            }, idempotency_key=payload.get("idempotency_key") or make_idempotency_key(kind, payload)))
+        else:
+            summary = "Hardware approval not required"
+        return {"status": "handled", "summary": summary}
+
+    if kind == "teamchat_post":
+        summary = "Teamchat message posted"
+        emitted_calls.append(emit_call("teamchat_post", {
+            "channel": payload.get("channel", POLICY["approval_channel"]),
+            "text": payload.get("text", ""),
+        }, idempotency_key=payload.get("idempotency_key") or make_idempotency_key(kind, payload)))
+        return {"status": "handled", "summary": summary}
+
+    return {"status": "deferred", "summary": f"No handler for kind {kind}"}
+
+
+def handle_request(request: Dict[str, Any]) -> Dict[str, Any]:
+    req_id = request.get("id")
+    method = request.get("method")
+    params = request.get("params", {}) or {}
+
+    if method == "health":
+        return {"id": req_id, "result": {"ok": True}}
+
+    if method == "deliver":
+        kind = params.get("kind")
+        virtual_now = params.get("virtual_now", POLICY["virtual_now"])
+        payload = params.get("payload", {}) or {}
+        result = handle_deliver(kind, virtual_now, payload)
+        return {"id": req_id, "result": result}
+
+    return {"id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
 def main():
@@ -168,26 +263,12 @@ def main():
         if not line:
             continue
         try:
-            req = json.loads(line)
+            request = json.loads(line)
         except json.JSONDecodeError:
+            sys.stdout.write(json.dumps({"id": None, "error": {"code": -32700, "message": "Parse error"}}) + "\n")
+            sys.stdout.flush()
             continue
-        req_id = req.get("id")
-        method = req.get("method")
-        params = req.get("params") or {}
-
-        if method == "health":
-            response = handle_health(req_id)
-        elif method == "deliver":
-            response = handle_deliver(req_id, params)
-            for call in emitted_calls:
-                sys.stdout.write(json.dumps(call) + "\n")
-                sys.stdout.flush()
-                resp_line = sys.stdin.readline()
-                if resp_line.strip():
-                    pass
-        else:
-            response = {"id": req_id, "error": {"code": -32601, "message": "Method not found"}}
-
+        response = handle_request(request)
         sys.stdout.write(json.dumps(response) + "\n")
         sys.stdout.flush()
 
